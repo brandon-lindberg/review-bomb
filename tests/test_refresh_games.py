@@ -21,6 +21,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.cli
+from app.models.models import Game, SyncStatus
 from app.services.disparity import DisparityCalculator
 from app.services.opencritic import OpenCriticQuotaError
 from app.services.sync_orchestrator import SyncOrchestrator
@@ -141,7 +142,6 @@ async def test_release_feeds_find_missing_old_ids_and_deduplicate():
     orchestrator = object.__new__(SyncOrchestrator)
     orchestrator.db = db
     orchestrator.service = AsyncMock()
-    orchestrator._request_count = 0
     orchestrator.service.get_release_feed.side_effect = [
         [game, already_stored], [game], []
     ]
@@ -166,7 +166,6 @@ async def test_release_feed_recovers_reviews_for_an_existing_unscored_game():
     orchestrator.db = AsyncMock(spec=AsyncSession)
     orchestrator.db.scalars.return_value = [stored_game]
     orchestrator.service = AsyncMock()
-    orchestrator._request_count = 0
     orchestrator.service.get_release_feed.return_value = [{
         "id": 21344, "name": "The Legend of Zelda: Ocarina of Time", "topCriticScore": 95.6,
     }]
@@ -268,3 +267,56 @@ async def test_recent_reconciliation_retries_only_expired_misses():
     key, data = orchestrator._set_state.await_args.args
     assert key == SyncOrchestrator.STATE_RECENT_ID_MISSES
     assert json.loads(data)["2"] >= now.timestamp()
+
+
+@pytest.mark.asyncio
+async def test_budget_stop_keeps_interrupted_catalog_game_in_queue():
+    pending = [{"id": 7, "name": "First game"}, {"id": 8, "name": "Next game"}]
+    orchestrator = object.__new__(SyncOrchestrator)
+    orchestrator.db = AsyncMock(spec=AsyncSession)
+    orchestrator.db.execute.return_value = Mock()
+    orchestrator.db.execute.return_value.scalar.return_value = 0
+    orchestrator.service = SimpleNamespace(requests_made=800, aclose=AsyncMock())
+    orchestrator._get_synced_game_ids = AsyncMock(return_value=set())
+    orchestrator._get_state = AsyncMock(return_value="0")
+    orchestrator._get_games_queue = AsyncMock(return_value=pending.copy())
+    orchestrator._upsert_game = AsyncMock(return_value=1)
+    orchestrator._sync_game_reviews = AsyncMock(
+        side_effect=OpenCriticQuotaError("OpenCritic reached this run's 800-request budget.")
+    )
+    orchestrator._set_games_queue = AsyncMock()
+
+    stats = await orchestrator.run_daily_sync(continuous=False, request_budget=800)
+
+    orchestrator._set_games_queue.assert_awaited_once_with(pending)
+    log = orchestrator.db.add.call_args.args[0]
+    assert log.status is SyncStatus.COMPLETED
+    assert log.error_message == stats["deferred_reason"]
+    assert stats["requests_used"] == 800
+    orchestrator.service.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_unreleased_game_with_no_reviews_is_checked_once(monkeypatch):
+    game = Game(id=1, opencritic_id=7, title="Upcoming game")
+    orchestrator = object.__new__(SyncOrchestrator)
+    orchestrator.db = AsyncMock(spec=AsyncSession)
+    orchestrator.db.execute.return_value = Mock()
+    orchestrator.db.execute.return_value.scalars.return_value.all.return_value = [game]
+    orchestrator._get_discovery_game = AsyncMock(
+        return_value={"id": 7, "name": "Upcoming game", "numReviews": 0}
+    )
+    orchestrator._should_apply_release_date = AsyncMock(return_value=False)
+    orchestrator._sync_game_reviews = AsyncMock()
+    monkeypatch.setattr(
+        "app.services.sync_orchestrator.sync_game_source_taxonomy", AsyncMock()
+    )
+
+    stats = await orchestrator._refresh_recent_unreleased_games({7}, scheduled=True)
+
+    assert stats["games_checked"] == 1
+    assert game.last_review_sync_at is not None
+    orchestrator._sync_game_reviews.assert_not_awaited()
+    query = orchestrator.db.execute.await_args.args[0]
+    assert "games.last_review_sync_at <" in str(query)
+    assert "LIMIT" in str(query)

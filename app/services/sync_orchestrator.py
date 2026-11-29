@@ -1,15 +1,10 @@
 """
 Sync orchestrator for OpenCritic data.
 
-API Plan: MEGA ($50/mo)
-- Unlimited requests
-- 100 requests/second rate limit (enforced by rate_limiter in opencritic.py)
-- 10GB bandwidth/month
-
 Features:
-- Continuous sync mode: fetches ALL games until complete
+- Discovers releases independently of their catalog position
+- Checkpoints catalog work when the request budget runs low
 - Extracts critics/outlets from review responses to maximize data per request
-- Saves progress periodically to allow resuming
 """
 
 import asyncio
@@ -44,15 +39,7 @@ from app.services.steam import SteamService
 
 
 class SyncOrchestrator:
-    """
-    Sync orchestrator for OpenCritic data.
-
-    MEGA plan strategy (100 req/s, unlimited requests):
-    - Fetches all game lists in bulk
-    - Fetches all reviews without request limits
-    - Extracts critics/outlets from review responses (no extra API calls)
-    - Rate limiting handled by opencritic.py (100 req/s)
-    """
+    """Sync games and reviews within the OpenCritic request allowance."""
 
     GAMES_PER_REQUEST = 20  # OpenCritic RapidAPI currently returns max 20 per page
     DEFAULT_STALE_PAGES_BEFORE_STOP = 5  # For fast incremental tail-scan runs
@@ -64,7 +51,9 @@ class SyncOrchestrator:
     RECENT_ID_MISS_RECHECK_HOURS = 24
     DISCOVERY_FEEDS = ("recently-released", "popular", "upcoming")
     CATALOG_GAP_BATCH_SIZE = 5
-    SCHEDULED_CATALOG_GAP_CHECKS = 150
+    SCHEDULED_CATALOG_GAP_CHECKS = 25
+    SCHEDULED_UNRELEASED_RECHECK_LIMIT = 100
+    SCHEDULED_UNRELEASED_RECHECK_HOURS = 48
     MATCH_NEW_GAME_GRACE_DAYS = 14  # Include newly added games even if release_date is old
     MATCH_STEAM_RETRY_DAYS = 7  # Retry window-only Steam misses (mostly console exclusives) weekly
     AUTO_REVIEW_REFRESH_DAYS = 14  # Rolling refresh window for existing games
@@ -93,7 +82,6 @@ class SyncOrchestrator:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.service = OpenCriticService()
-        self._request_count = 0  # For stats tracking only
         self._malformed_games_quarantined = 0
 
     @staticmethod
@@ -327,7 +315,6 @@ class SyncOrchestrator:
         """
         print(f"Fetching games batch (skip={skip})...")
         games = await self.service.get_games(skip=skip, limit=self.GAMES_PER_REQUEST, sort="date")
-        self._request_count += 1
 
         if not games:
             return [], 0
@@ -563,8 +550,6 @@ class SyncOrchestrator:
         reviews = await self.service.get_game_reviews(
             opencritic_game_id, **({"strict": True} if strict else {})
         )
-        self._request_count += 1
-
         synced_count = 0
         # Track journalist/outlet published_at for last_review_at updates
         journalist_latest: Dict[int, datetime] = {}
@@ -711,7 +696,6 @@ class SyncOrchestrator:
         return reviews
 
     async def _get_discovery_game(self, opencritic_id: int) -> Optional[Dict[str, Any]]:
-        self._request_count += 1
         game_data = await self.service.get_game(
             opencritic_id, quiet_missing=True, strict=True, max_retries=6
         )
@@ -726,7 +710,6 @@ class SyncOrchestrator:
         candidate_ids = set()
         scored_ids = set()
         for feed in self.DISCOVERY_FEEDS:
-            self._request_count += 1
             rows = await self.service.get_release_feed(feed)
             for game in rows:
                 if not self._is_valid_opencritic_game_data(game):
@@ -911,7 +894,7 @@ class SyncOrchestrator:
         return stats
 
     async def _refresh_recent_unreleased_games(
-        self, synced_ids: Set[int]
+        self, synced_ids: Set[int], *, scheduled: bool = False,
     ) -> Dict[str, int]:
         """
         Recheck all games with unknown/future release dates.
@@ -934,18 +917,26 @@ class SyncOrchestrator:
         if not synced_ids:
             return stats
 
-        today = datetime.now(timezone.utc).date()
+        now = datetime.now(timezone.utc)
+        today = now.date()
 
-        candidates_result = await self.db.execute(
-            select(Game).where(
-                Game.opencritic_id.isnot(None),
-                or_(
-                    Game.release_date.is_(None),
-                    Game.release_date > today,
-                    self._no_release_evidence_condition(),
-                ),
+        query = select(Game).where(
+            Game.opencritic_id.isnot(None),
+            or_(
+                Game.release_date.is_(None),
+                Game.release_date > today,
+                self._no_release_evidence_condition(),
+            ),
+        )
+        if scheduled:
+            cutoff = now - timedelta(hours=self.SCHEDULED_UNRELEASED_RECHECK_HOURS)
+            query = query.where(
+                or_(Game.last_review_sync_at.is_(None), Game.last_review_sync_at < cutoff)
+            ).order_by(Game.last_review_sync_at.asc().nulls_first()).limit(
+                self.SCHEDULED_UNRELEASED_RECHECK_LIMIT
             )
-            .order_by(
+        candidates_result = await self.db.execute(
+            query.order_by(
                 Game.release_date.asc().nulls_first(),
                 Game.opencritic_id.desc().nulls_last(),
                 Game.id.desc(),
@@ -969,8 +960,12 @@ class SyncOrchestrator:
             old_release_date = game.release_date
             metadata_updated = False
 
-            game_data = await self.service.get_game(opencritic_game_id)
-            self._request_count += 1
+            if scheduled:
+                game_data = await self._get_discovery_game(opencritic_game_id)
+                if game_data is None:
+                    continue
+            else:
+                game_data = await self.service.get_game(opencritic_game_id)
             if game_data:
                 transformed = OpenCriticService.transform_game(game_data)
                 await sync_game_source_taxonomy(
@@ -1017,11 +1012,18 @@ class SyncOrchestrator:
                         setattr(game, field, new_value)
                         metadata_updated = True
 
-            reviews_synced = await self._sync_game_reviews(opencritic_game_id, game.id)
-            await self._update_game_critic_aggregates(game.id)
+            reviews_synced = 0
+            if not (
+                scheduled and game_data.get("numReviews") == 0
+                and not game.critic_review_count
+            ):
+                reviews_synced = await self._sync_game_reviews(
+                    opencritic_game_id, game.id, strict=scheduled
+                )
+                await self._update_game_critic_aggregates(game.id)
             stats["reviews_synced"] += reviews_synced
 
-            if reviews_synced > 0:
+            if scheduled or reviews_synced > 0:
                 game.last_review_sync_at = datetime.now(timezone.utc)
 
             if metadata_updated:
@@ -1045,6 +1047,7 @@ class SyncOrchestrator:
         review_refresh_days: int = AUTO_REVIEW_REFRESH_DAYS,
         review_refresh_limit: Optional[int] = AUTO_REVIEW_REFRESH_LIMIT,
         review_refresh_min_hours: int = AUTO_REVIEW_REFRESH_MIN_HOURS,
+        request_budget: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Run the sync.
@@ -1060,9 +1063,12 @@ class SyncOrchestrator:
             review_refresh_days: Release/created window used for auto refresh.
             review_refresh_limit: Max games to refresh automatically per run.
             review_refresh_min_hours: Skip games refreshed within this many hours.
+            request_budget: Maximum HTTP attempts before deferring work to another run.
 
         Returns stats about what was synced.
         """
+        scheduled = request_budget is not None
+        self.service.request_budget = request_budget
         tail_scan_mode = continuous and not full_scan
         use_stale_stop = tail_scan_mode and stale_pages_before_stop > 0
         print(
@@ -1097,6 +1103,8 @@ class SyncOrchestrator:
             "outlets_discovered": 0,
             "requests_used": 0,
         }
+        games_queue = None
+        pending_game = None
 
         try:
             # Count existing entities for stats
@@ -1111,12 +1119,6 @@ class SyncOrchestrator:
                 stats["release_feed_discovered"] = discovery["games_synced"]
                 stats["games_synced"] += discovery["games_synced"]
                 stats["reviews_synced"] += discovery["reviews_synced"]
-                # Give the audit quota before the wider reconciliation and review sweeps.
-                if synced_ids:
-                    audit = await self.audit_catalog_gaps(limit=self.SCHEDULED_CATALOG_GAP_CHECKS)
-                    stats["games_synced"] += audit["games_synced"]
-                    stats["reviews_synced"] += audit["reviews_synced"]
-                    print(f"  Historical OpenCritic gaps checked: {audit['ids_checked']}")
             games_queue = await self._get_games_queue()
             all_games_fetched = False
             last_skip = int(await self._get_state(self.STATE_LAST_GAME_SKIP, "0"))
@@ -1147,6 +1149,7 @@ class SyncOrchestrator:
             while not all_games_fetched:
                 # If queue is empty, fetch more games
                 if not games_queue:
+                    pending_game = None
                     # Fetch a batch of games
                     batch, api_count = await self._fetch_game_batch(skip=next_skip)
                     pages_fetched += 1
@@ -1207,6 +1210,7 @@ class SyncOrchestrator:
                 # Process games from queue
                 while games_queue:
                     game_data = games_queue.pop(0)
+                    pending_game = game_data
                     opencritic_game_id = game_data.get("id")
 
                     if not opencritic_game_id or opencritic_game_id in synced_ids:
@@ -1263,16 +1267,12 @@ class SyncOrchestrator:
                         await self._set_games_queue(games_queue)
                         print(f"Progress: {stats['games_synced']} games synced, {stats['reviews_synced']} reviews")
 
+            pending_game = None
             if continuous:
                 reconcile_stats = await self._reconcile_recent_id_window(synced_ids)
                 stats["id_reconcile_discovered"] += reconcile_stats["discovered"]
                 stats["games_synced"] += reconcile_stats["games_synced"]
                 stats["reviews_synced"] += reconcile_stats["reviews_synced"]
-
-                recheck_stats = await self._refresh_recent_unreleased_games(synced_ids)
-                stats["unreleased_games_rechecked"] += recheck_stats["games_checked"]
-                stats["release_dates_updated"] += recheck_stats["release_dates_updated"]
-                stats["reviews_synced"] += recheck_stats["reviews_synced"]
 
                 if auto_refresh_recent_reviews:
                     recent_games = await self._get_recent_review_refresh_games(
@@ -1293,6 +1293,19 @@ class SyncOrchestrator:
                     stats["recent_reviews_refresh_failed"] += refresh_stats["games_failed"]
                     stats["reviews_synced"] += refresh_stats["reviews_synced"]
 
+                recheck_stats = await self._refresh_recent_unreleased_games(
+                    synced_ids, scheduled=scheduled
+                )
+                stats["unreleased_games_rechecked"] += recheck_stats["games_checked"]
+                stats["release_dates_updated"] += recheck_stats["release_dates_updated"]
+                stats["reviews_synced"] += recheck_stats["reviews_synced"]
+
+                if synced_ids:
+                    audit = await self.audit_catalog_gaps(limit=self.SCHEDULED_CATALOG_GAP_CHECKS)
+                    stats["games_synced"] += audit["games_synced"]
+                    stats["reviews_synced"] += audit["reviews_synced"]
+                    print(f"  Historical OpenCritic gaps checked: {audit['ids_checked']}")
+
             # Clear persisted queue on clean completion so next run starts fresh.
             await self._set_games_queue([])
 
@@ -1302,7 +1315,7 @@ class SyncOrchestrator:
 
             stats["journalists_discovered"] = (journalists_after.scalar() or 0) - journalists_count_before
             stats["outlets_discovered"] = (outlets_after.scalar() or 0) - outlets_count_before
-            stats["requests_used"] = self._request_count
+            stats["requests_used"] = self.service.requests_made
             stats["malformed_games_quarantined"] = self._malformed_games_quarantined
 
             # Update sync log
@@ -1344,6 +1357,21 @@ class SyncOrchestrator:
 
         except Exception as e:
             await self.db.rollback()
+            if scheduled and isinstance(e, OpenCriticQuotaError):
+                if games_queue is not None:
+                    if pending_game is not None:
+                        games_queue.insert(0, pending_game)
+                    await self._set_games_queue(games_queue)
+                stats["deferred_reason"] = str(e)
+                stats["requests_used"] = self.service.requests_made
+                sync_log.status = SyncStatus.COMPLETED
+                sync_log.records_processed = stats["games_synced"]
+                sync_log.records_created = stats["reviews_synced"]
+                sync_log.error_message = stats["deferred_reason"]
+                sync_log.completed_at = datetime.now(timezone.utc)
+                await self.db.commit()
+                print(f"OpenCritic deferred after {stats['requests_used']} HTTP attempts: {e}")
+                return stats
             sync_log.status = SyncStatus.FAILED
             sync_log.error_message = str(e)
             sync_log.completed_at = datetime.now(timezone.utc)
@@ -1500,7 +1528,6 @@ class SyncOrchestrator:
                         raise RuntimeError(f"No OpenCritic details for game {game.opencritic_id}")
                 else:
                     game_data = await self.service.get_game(game.opencritic_id)
-                    self._request_count += 1
                 if game_data:
                     transformed = OpenCriticService.transform_game(game_data)
                     await sync_game_source_taxonomy(

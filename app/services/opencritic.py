@@ -6,6 +6,7 @@ Fetches critics, outlets, games, and reviews from OpenCritic via RapidAPI.
 
 import asyncio
 from datetime import datetime
+from time import monotonic
 from typing import Optional, List, Dict, Any, Set
 from decimal import Decimal
 
@@ -36,7 +37,7 @@ class OpenCriticAuthError(RuntimeError):
 
 
 class OpenCriticQuotaError(RuntimeError):
-    """Raised when the daily OpenCritic request allowance is exhausted."""
+    """Raised when a run reaches its budget or the provider quota."""
 
 
 def _network_retry_backoff(attempt: int) -> int:
@@ -51,6 +52,8 @@ class OpenCriticService:
 
     BASE_URL = "https://opencritic-api.p.rapidapi.com"
     IMAGE_CDN_URL = "https://img.opencritic.com"
+    QUOTA_RESERVE = 25
+    SCHEDULED_QUOTA_RESERVE = 150
 
     @classmethod
     def _normalize_image_url(cls, value: Any) -> Optional[str]:
@@ -87,6 +90,10 @@ class OpenCriticService:
             "X-RapidAPI-Host": settings.opencritic_api_host,
         }
         self._client: Optional[httpx.AsyncClient] = None
+        self.requests_made = 0
+        self.request_budget: Optional[int] = None
+        self._quota_remaining: Optional[int] = None
+        self._quota_reset_at: Optional[float] = None
 
     async def __aenter__(self) -> "OpenCriticService":
         await self._get_client()
@@ -125,6 +132,44 @@ class OpenCriticService:
             )
         return self._client
 
+    def _reserve_request(self) -> None:
+        """Count each HTTP attempt and keep a margin below the provider limit."""
+        if self.request_budget is not None and self.requests_made >= self.request_budget:
+            raise OpenCriticQuotaError(
+                f"OpenCritic reached this run's {self.request_budget}-request budget."
+            )
+        if self._quota_reset_at is not None and monotonic() >= self._quota_reset_at:
+            self._quota_remaining = None
+            self._quota_reset_at = None
+
+        if self._quota_remaining is not None:
+            reserve = (
+                self.QUOTA_RESERVE if self.request_budget is None
+                else self.SCHEDULED_QUOTA_RESERVE
+            )
+            if self._quota_remaining <= reserve:
+                raise OpenCriticQuotaError(
+                    f"OpenCritic has {self._quota_remaining} requests left "
+                    f"and is protecting a reserve of {reserve}."
+                )
+            self._quota_remaining -= 1
+        self.requests_made += 1
+
+    def _read_quota(self, headers: httpx.Headers) -> None:
+        try:
+            remaining = max(0, int(headers["X-RateLimit-Requests-Remaining"]))
+        except (KeyError, ValueError):
+            return
+        # Parallel responses can arrive out of order. A later arrival must
+        # never restore requests that another caller already reserved.
+        if self._quota_remaining is None or remaining < self._quota_remaining:
+            self._quota_remaining = remaining
+        reset = headers.get("X-RateLimit-Requests-Reset", "")
+        if reset.isdecimal():
+            reset_at = monotonic() + int(reset)
+            if self._quota_reset_at is None or reset_at < self._quota_reset_at:
+                self._quota_reset_at = reset_at
+
     async def _request(
         self,
         method: str,
@@ -142,12 +187,14 @@ class OpenCriticService:
 
         for attempt in range(max_retries):
             async with rate_limiter:
+                self._reserve_request()
                 try:
                     response = await client.request(
                         method,
                         f"{self.BASE_URL}{endpoint}",
                         params=params,
                     )
+                    self._read_quota(response.headers)
                     response.raise_for_status()
 
                     # Handle empty responses

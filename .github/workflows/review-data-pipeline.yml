@@ -5,6 +5,11 @@ on:
     # Twice daily, 12 hours apart
     - cron: '30 0,12 * * *'
   workflow_dispatch:
+    inputs:
+      opencritic_only:
+        description: 'Run just the OpenCritic catalog sync'
+        type: boolean
+        default: false
 
 # One pipeline at a time. A second run waits rather than cancelling the first,
 # because every stage writes to the shared production database.
@@ -52,13 +57,15 @@ jobs:
       - name: Sync OpenCritic catalog
         # Observed 28-40 min across the last 15 successful runs.
         timeout-minutes: 90
-        run: python -u -m app sync
+        # The plan allows 2,000 calls per day. Count pages and retries within
+        # each 800-call run so two runs leave room for on-demand refreshes.
+        run: python -u -m app sync --request-budget 800 --review-refresh-min-hours 20 --review-refresh-limit 120
 
   match:
     name: Match games to Steam and Metacritic
     runs-on: ubuntu-latest
     needs: [migrate, sync]
-    if: ${{ !cancelled() && needs.migrate.result == 'success' }}
+    if: ${{ !cancelled() && needs.migrate.result == 'success' && !inputs.opencritic_only }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-env
@@ -71,7 +78,7 @@ jobs:
     name: Sync Metacritic scores
     runs-on: ubuntu-latest
     needs: [migrate, match]
-    if: ${{ !cancelled() && needs.migrate.result == 'success' }}
+    if: ${{ !cancelled() && needs.migrate.result == 'success' && !inputs.opencritic_only }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-env
@@ -89,7 +96,7 @@ jobs:
     name: Refresh disparity and publish site stats
     runs-on: ubuntu-latest
     needs: [migrate, metacritic]
-    if: ${{ !cancelled() && needs.migrate.result == 'success' }}
+    if: ${{ !cancelled() && needs.migrate.result == 'success' && !inputs.opencritic_only }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-env
@@ -106,7 +113,7 @@ jobs:
     name: Revalidate public discovery surfaces
     runs-on: ubuntu-latest
     needs: [migrate, disparity]
-    if: ${{ !cancelled() && needs.migrate.result == 'success' }}
+    if: ${{ !cancelled() && needs.migrate.result == 'success' && !inputs.opencritic_only }}
     steps:
       - name: Revalidate public discovery surfaces
         shell: bash

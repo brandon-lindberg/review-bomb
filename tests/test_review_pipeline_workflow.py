@@ -55,6 +55,12 @@ def test_sync_does_not_disable_its_incremental_stop(workflow_text: str):
     assert "--stale-pages 0" not in workflow_text
 
 
+def test_twice_daily_sync_leaves_quota_for_manual_refreshes(workflow_text: str):
+    budget = re.search(r"app sync .*--request-budget (\d+)", workflow_text)
+    assert budget is not None
+    assert 2 * int(budget.group(1)) <= 1600
+
+
 @pytest.mark.parametrize("command", PIPELINE_COMMANDS)
 def test_each_pipeline_command_is_its_own_named_step(
     workflow_text: str, command: str

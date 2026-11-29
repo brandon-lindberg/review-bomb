@@ -271,6 +271,9 @@ async def _resolve_target_game_with_title_fallback(db, Game, identifier: str):
 
 async def cmd_sync(args):
     """Handle sync command."""
+    if args.request_budget is not None and args.request_budget < 1:
+        print("--request-budget must be at least 1")
+        return 1
     async with async_session_maker() as db:
         orchestrator = SyncOrchestrator(db)
 
@@ -338,9 +341,13 @@ async def cmd_sync(args):
                 review_refresh_days=args.review_refresh_days,
                 review_refresh_limit=args.review_refresh_limit,
                 review_refresh_min_hours=args.review_refresh_min_hours,
+                request_budget=args.request_budget,
             )
             print(f"\n{'='*50}")
-            print("Sync completed successfully!")
+            if stats.get("deferred_reason"):
+                print("Sync saved progress and deferred work until the next run.")
+            else:
+                print("Sync completed successfully!")
             print(f"{'='*50}")
             return 0
         except Exception as e:
@@ -3812,6 +3819,10 @@ def main():
         help="Resume the catalog gap audit at this OpenCritic ID",
     )
     sync_parser.add_argument("--stale-pages", type=int, default=5, help="Incremental mode: stop after N consecutive pages with no new games (default: 5, use 0 to disable)")
+    sync_parser.add_argument(
+        "--request-budget", type=int,
+        help="Maximum OpenCritic HTTP attempts before saving progress and deferring work",
+    )
     sync_parser.add_argument(
         "--no-auto-review-refresh",
         action="store_true",

@@ -71,6 +71,41 @@ async def test_daily_quota_is_reported_without_retrying(no_sleep):
 
 
 @pytest.mark.asyncio
+async def test_request_budget_counts_retry_attempts(no_sleep):
+    transport = RecordingTransport([httpx.Response(503), httpx.Response(200, json={})])
+    async with _service_with(transport) as service:
+        service.request_budget = 1
+        with pytest.raises(OpenCriticQuotaError, match="1-request budget"):
+            await service.get_game(7)
+        assert service.requests_made == 1
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_review_pagination_cannot_exceed_request_budget():
+    transport = RecordingTransport([httpx.Response(200, json=[{}] * 20)])
+    async with _service_with(transport) as service:
+        service.request_budget = 1
+        with pytest.raises(OpenCriticQuotaError, match="1-request budget"):
+            await service.get_game_reviews(7, strict=True)
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduled_run_preserves_provider_reserve():
+    first = httpx.Response(
+        200, json={"id": 7}, headers={"X-RateLimit-Requests-Remaining": "150"}
+    )
+    transport = RecordingTransport([first])
+    async with _service_with(transport) as service:
+        service.request_budget = 800
+        assert await service.get_game(7) == {"id": 7}
+        with pytest.raises(OpenCriticQuotaError, match="protecting a reserve of 150"):
+            await service.get_game(8)
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_client_is_created_once_and_reused():
     service = OpenCriticService()
     first = await service._get_client()
