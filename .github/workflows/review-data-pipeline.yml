@@ -57,9 +57,9 @@ jobs:
       - name: Sync OpenCritic catalog
         # Observed 28-40 min across the last 15 successful runs.
         timeout-minutes: 90
-        # The plan allows 2,000 calls per day. Count pages and retries within
-        # each 800-call run so two runs leave room for on-demand refreshes.
-        run: python -u -m app sync --request-budget 800 --review-refresh-min-hours 20 --review-refresh-limit 120
+        # Discover launches first and refresh a rolling 45-day release window.
+        # OpenCritic reports the remaining allowance shared by both daily runs.
+        run: python -u -m app sync --scheduled --review-refresh-days 45
 
   match:
     name: Match games to Steam and Metacritic

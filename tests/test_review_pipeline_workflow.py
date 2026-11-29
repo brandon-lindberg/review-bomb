@@ -55,10 +55,12 @@ def test_sync_does_not_disable_its_incremental_stop(workflow_text: str):
     assert "--stale-pages 0" not in workflow_text
 
 
-def test_twice_daily_sync_leaves_quota_for_manual_refreshes(workflow_text: str):
-    budget = re.search(r"app sync .*--request-budget (\d+)", workflow_text)
-    assert budget is not None
-    assert 2 * int(budget.group(1)) <= 1600
+def test_scheduled_sync_prioritizes_releases_and_uses_live_quota(workflow_text: str):
+    command = next(line for line in workflow_text.splitlines() if "app sync" in line)
+    assert "--scheduled" in command
+    assert "--review-refresh-days 45" in command
+    assert "--request-budget" not in command
+    assert "--review-refresh-limit" not in command
 
 
 @pytest.mark.parametrize("command", PIPELINE_COMMANDS)

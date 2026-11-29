@@ -342,6 +342,7 @@ async def cmd_sync(args):
                 review_refresh_limit=args.review_refresh_limit,
                 review_refresh_min_hours=args.review_refresh_min_hours,
                 request_budget=args.request_budget,
+                scheduled=args.scheduled,
             )
             print(f"\n{'='*50}")
             if stats.get("deferred_reason"):
@@ -3822,6 +3823,10 @@ def main():
     sync_parser.add_argument(
         "--request-budget", type=int,
         help="Maximum OpenCritic HTTP attempts before saving progress and deferring work",
+    )
+    sync_parser.add_argument(
+        "--scheduled", action="store_true",
+        help="Prioritize launch coverage and continue while the provider quota allows",
     )
     sync_parser.add_argument(
         "--no-auto-review-refresh",

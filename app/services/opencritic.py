@@ -53,7 +53,7 @@ class OpenCriticService:
     BASE_URL = "https://opencritic-api.p.rapidapi.com"
     IMAGE_CDN_URL = "https://img.opencritic.com"
     QUOTA_RESERVE = 25
-    SCHEDULED_QUOTA_RESERVE = 150
+    SCHEDULED_BUDGET_WITHOUT_QUOTA_HEADERS = 800
 
     @classmethod
     def _normalize_image_url(cls, value: Any) -> Optional[str]:
@@ -92,6 +92,8 @@ class OpenCriticService:
         self._client: Optional[httpx.AsyncClient] = None
         self.requests_made = 0
         self.request_budget: Optional[int] = None
+        self.use_provider_quota = False
+        self._requests_without_quota = 0
         self._quota_remaining: Optional[int] = None
         self._quota_reset_at: Optional[float] = None
 
@@ -143,16 +145,19 @@ class OpenCriticService:
             self._quota_reset_at = None
 
         if self._quota_remaining is not None:
-            reserve = (
-                self.QUOTA_RESERVE if self.request_budget is None
-                else self.SCHEDULED_QUOTA_RESERVE
-            )
-            if self._quota_remaining <= reserve:
+            if self._quota_remaining <= self.QUOTA_RESERVE:
                 raise OpenCriticQuotaError(
                     f"OpenCritic has {self._quota_remaining} requests left "
-                    f"and is protecting a reserve of {reserve}."
+                    f"and is protecting a reserve of {self.QUOTA_RESERVE}."
                 )
             self._quota_remaining -= 1
+        elif self.use_provider_quota:
+            if self._requests_without_quota >= self.SCHEDULED_BUDGET_WITHOUT_QUOTA_HEADERS:
+                raise OpenCriticQuotaError(
+                    f"OpenCritic quota is unavailable and this run reached the "
+                    f"{self.SCHEDULED_BUDGET_WITHOUT_QUOTA_HEADERS}-request fallback budget."
+                )
+            self._requests_without_quota += 1
         self.requests_made += 1
 
     def _read_quota(self, headers: httpx.Headers) -> None:
@@ -160,6 +165,7 @@ class OpenCriticService:
             remaining = max(0, int(headers["X-RateLimit-Requests-Remaining"]))
         except (KeyError, ValueError):
             return
+        self._requests_without_quota = 0
         # Parallel responses can arrive out of order. A later arrival must
         # never restore requests that another caller already reserved.
         if self._quota_remaining is None or remaining < self._quota_remaining:

@@ -1,9 +1,11 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.dialects import postgresql
 
+from app.models.models import Game
 from app.services.sync_orchestrator import SyncOrchestrator
 
 
@@ -208,3 +210,38 @@ def test_targeted_review_refresh_ignores_release_window():
     assert "games.opencritic_id IN (17842)" in sql
     assert "games.release_date >=" not in sql
     assert "games.created_at >=" not in sql
+
+
+def test_scheduled_review_refresh_prioritizes_launches_then_newest_releases():
+    now = datetime.now(timezone.utc)
+    recently_checked = now - timedelta(hours=12)
+    stale = now - timedelta(hours=50)
+    today = now.date()
+    cases = [
+        (1, today + timedelta(days=2), recently_checked),
+        (2, today - timedelta(days=45), stale),
+        (3, today - timedelta(days=46), None),
+        (4, today - timedelta(days=1), recently_checked),
+        (5, today + timedelta(days=30), stale),
+        (6, today - timedelta(days=10), recently_checked),
+        (7, today + timedelta(days=1), recently_checked),
+        (8, today - timedelta(days=6), stale),
+        (9, None, None),
+    ]
+    query = _orchestrator(_FakeDb())._build_recent_review_refresh_query(
+        days=45, all_games=False, min_hours_since_last_sync=6, scheduled=True,
+    ).with_only_columns(Game.opencritic_id)
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE games (id INTEGER PRIMARY KEY, opencritic_id INTEGER, "
+                "release_date DATE, last_review_sync_at DATETIME)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO games VALUES (?, ?, ?, ?)",
+                [(game_id, game_id, release, checked) for game_id, release, checked in cases],
+            )
+            assert conn.scalars(query).all() == [7, 1, 4, 8, 2, 5]
+    finally:
+        engine.dispose()

@@ -92,15 +92,29 @@ async def test_review_pagination_cannot_exceed_request_budget():
 
 
 @pytest.mark.asyncio
-async def test_scheduled_run_preserves_provider_reserve():
+async def test_scheduled_run_can_exceed_fallback_budget_with_provider_quota():
     first = httpx.Response(
-        200, json={"id": 7}, headers={"X-RateLimit-Requests-Remaining": "150"}
+        200, json={"id": 7}, headers={"X-RateLimit-Requests-Remaining": "26"}
     )
-    transport = RecordingTransport([first])
+    transport = RecordingTransport([first, httpx.Response(200, json={"id": 8})])
     async with _service_with(transport) as service:
-        service.request_budget = 800
+        service.use_provider_quota = True
+        service._requests_without_quota = service.SCHEDULED_BUDGET_WITHOUT_QUOTA_HEADERS - 1
         assert await service.get_game(7) == {"id": 7}
-        with pytest.raises(OpenCriticQuotaError, match="protecting a reserve of 150"):
+        assert await service.get_game(8) == {"id": 8}
+        with pytest.raises(OpenCriticQuotaError, match="protecting a reserve of 25"):
+            await service.get_game(9)
+    assert len(transport.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_scheduled_run_uses_fallback_budget_if_quota_is_unavailable(monkeypatch):
+    transport = RecordingTransport([httpx.Response(200, json={"id": 7})])
+    async with _service_with(transport) as service:
+        service.use_provider_quota = True
+        monkeypatch.setattr(service, "SCHEDULED_BUDGET_WITHOUT_QUOTA_HEADERS", 1)
+        assert await service.get_game(7) == {"id": 7}
+        with pytest.raises(OpenCriticQuotaError, match="fallback budget"):
             await service.get_game(8)
     assert len(transport.requests) == 1
 
